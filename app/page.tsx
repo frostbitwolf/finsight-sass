@@ -1,125 +1,263 @@
+"use client";
 
-function prepareImageForUpload(file: File): Promise<{ base64: string; mimeType: string; previewUrl: string }> {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result !== 'string') {
-          reject(new Error('Could not read file'));
-          return;
-        }
-        const img = new Image();
-        img.onload = () => {
-          const maxDim = 1200;
-          let { width, height } = img;
-          if (width > maxDim || height > maxDim) {
-            if (width >= height) {
-              height = Math.round((height * maxDim) / width);
-              width = maxDim;
-            } else {
-              width = Math.round((width * maxDim) / height);
-              height = maxDim;
-            }
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            const base64 = (reader.result as string).split(',')[1] || '';
-            resolve({ base64, mimeType: file.type, previewUrl: reader.result as string });
-            return;
-          }
-          ctx.drawImage(img, 0, 0, width, height);
-          const outMime = 'image/jpeg';
-          const compressedUrl = canvas.toDataURL(outMime, 0.8);
-          resolve({
-            base64: compressedUrl.split(',')[1] || '',
-            mimeType: outMime,
-            previewUrl: compressedUrl,
-          });
-        };
-        img.onerror = () => reject(new Error('Could not load image'));
-        img.src = reader.result;
-      };
-      reader.onerror = () => reject(new Error('Failed to read file'));
-      reader.readAsDataURL(file);
-    });
+import React, { useEffect, useState } from "react";
+import { supabase } from "@/lib/supabase";
+
+const CURRENCIES = ["AED", "INR", "USD", "EUR", "GBP", "SAR"] as const;
+type CurrencyCode = (typeof CURRENCIES)[number];
+
+interface InvoiceRecord {
+  id: string;
+  file_name: string;
+  currency: CurrencyCode;
+  amount?: number | null;
+  created_at?: string;
+}
+
+async function resizeImageToMax1200(file: File): Promise<File> {
+  if (!file.type.startsWith("image/")) return file;
+
+  const imageBitmap = await createImageBitmap(file);
+  const maxDim = 1200;
+  const { width, height } = imageBitmap;
+
+  if (width <= maxDim && height <= maxDim) {
+    imageBitmap.close();
+    return file;
   }
 
-  async function processFile(file: File) {
-    if (!user) return;
-    if (!file.type.startsWith('image/')) {
-      setError('Please upload an image file (PNG, JPG, or WEBP).');
+  const scale = Math.min(maxDim / width, maxDim / height);
+  const targetWidth = Math.round(width * scale);
+  const targetHeight = Math.round(height * scale);
+
+  const canvas = document.createElement("canvas");
+  canvas.width = targetWidth;
+  canvas.height = targetHeight;
+
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    imageBitmap.close();
+    return file;
+  }
+
+  ctx.drawImage(imageBitmap, 0, 0, targetWidth, targetHeight);
+  imageBitmap.close();
+
+  const blob = await new Promise<Blob | null>((resolve) =>
+    canvas.toBlob(resolve, file.type || "image/jpeg", 0.85)
+  );
+
+  if (!blob) return file;
+  return new File([blob], file.name, { type: blob.type || file.type });
+}
+
+export default function FinSightPage() {
+  const [user, setUser] = useState<{ id: string; email?: string } | null>(null);
+  const [baseCurrency, setBaseCurrency] = useState<CurrencyCode>("AED");
+  const [invoices, setInvoices] = useState<InvoiceRecord[]>([]);
+  const [selectedInvoice, setSelectedInvoice] = useState<InvoiceRecord | null>(null);
+  const [fileName, setFileName] = useState<string>("");
+  const [preview, setPreview] = useState<string | null>(null);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [loading, setLoading] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+
+    async function loadSessionAndInvoices() {
+      const { data: authData } = await supabase.auth.getUser();
+      if (!active) return;
+
+      const currentUser = authData.user
+        ? { id: authData.user.id, email: authData.user.email }
+        : null;
+      setUser(currentUser);
+
+      if (currentUser) {
+        const { data, error: dbError } = await supabase
+          .from("invoices")
+          .select("*")
+          .order("created_at", { ascending: false });
+
+        if (!active) return;
+        if (dbError) {
+          setError(dbError.message);
+        } else if (data) {
+          setInvoices(data as InvoiceRecord[]);
+        }
+      }
+    }
+
+    loadSessionAndInvoices();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    setError(null);
+    setSuccess(null);
+
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setSelectedFile(file);
+    setFileName(file.name);
+
+    if (file.type.startsWith("image/")) {
+      const objectUrl = URL.createObjectURL(file);
+      setPreview(objectUrl);
+    } else {
+      setPreview(null);
+    }
+  }
+
+  async function handleProcessInvoice(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setSuccess(null);
+
+    if (!selectedFile) {
+      setError("Please select an invoice file first.");
       return;
     }
 
-    setError(null);
-    setSuccess(null);
     setLoading(true);
-    setFileName(file.name);
-
     const controller = new AbortController();
-    const clientTimeout = setTimeout(() => controller.abort(), 45000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 45_000);
 
     try {
-      const { base64, mimeType, previewUrl } = await prepareImageForUpload(file);
-      setPreview(previewUrl);
+      const preparedFile = await resizeImageToMax1200(selectedFile);
+      const formData = new FormData();
+      formData.append("file", preparedFile);
+      formData.append("currency", baseCurrency);
+      if (user?.id) {
+        formData.append("userId", user.id);
+      }
 
-      const res = await fetch('/api/extract', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+      const response = await fetch("/api/analyze", {
+        method: "POST",
+        body: formData,
         signal: controller.signal,
-        body: JSON.stringify({ imageBase64: base64, mimeType }),
       });
 
-      const extracted = await res.json();
-      if (!res.ok) throw new Error(extracted.error || 'Extraction failed');
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(payload?.error || "Failed to analyze invoice.");
+      }
 
-      const isDup = invoices.some(
-        (inv) =>
-          (extracted.invoice_number && inv.invoice_number === extracted.invoice_number) ||
-          (extracted.vendor_name &&
-            inv.vendor_name?.toLowerCase() === extracted.vendor_name.toLowerCase() &&
-            Number(inv.total_amount) === Number(extracted.total_amount))
-      );
+      const created: InvoiceRecord = payload.invoice ?? {
+        id: crypto.randomUUID(),
+        file_name: preparedFile.name,
+        currency: baseCurrency,
+        amount: payload.amount ?? null,
+        created_at: new Date().toISOString(),
+      };
 
-      const { data: saved, error: dbError } = await supabase
-        .from('invoices')
-        .insert([
-          {
-            invoice_number: extracted.invoice_number,
-            vendor_name: extracted.vendor_name,
-            invoice_date: extracted.invoice_date,
-            due_date: extracted.due_date,
-            total_amount: extracted.total_amount,
-            tax_amount: extracted.tax_amount ?? 0,
-            currency: extracted.currency || baseCurrency,
-            line_items: extracted.line_items || [],
-            status: 'Pending',
-            user_id: user.id,
-            uploaded_by: user.email,
-          },
-        ])
-        .select()
-        .single();
-
-      if (dbError) throw new Error(dbError.message);
-
-      setInvoices((prev) => [saved, ...prev]);
-      setSelectedInvoice(saved);
-      setSuccess(
-        isDup
-          ? `Saved "${extracted.vendor_name || file.name}" — warning: possible duplicate detected.`
-          : `Extracted "${extracted.vendor_name || file.name}" and saved to your workspace.`
-      );
-    } catch (err: any) {
-      if (err?.name === 'AbortError') {
-        setError('Request timed out. Please check your connection or try again.');
+      setInvoices((prev: InvoiceRecord[]) => [created, ...prev]);
+      setSelectedInvoice(created);
+      setSuccess("Invoice processed successfully.");
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setError("Request timed out after 45 seconds.");
+      } else if (err instanceof Error) {
+        setError(err.message);
       } else {
-        setError(err?.message || 'Something went wrong during extraction.');
+        setError("Unexpected error while processing invoice.");
       }
     } finally {
-      clearTimeout(clientTimeout);
+      window.clearTimeout(timeoutId);
       setLoading(false);
     }
   }
+
+  return (
+    <main className="mx-auto max-w-4xl space-y-6 p-6">
+      <header className="flex flex-wrap items-center justify-between gap-4 border-b pb-4">
+        <div>
+          <h1 className="text-2xl font-bold">FinSight</h1>
+          <p className="text-sm text-gray-500">
+            {user?.email ? `Signed in as ${user.email}` : "Guest / Unauthenticated session"}
+          </p>
+        </div>
+
+        <label className="flex items-center gap-2 text-sm font-medium">
+          <span>Base Currency</span>
+          <select
+            value={baseCurrency}
+            onChange={(e) => setBaseCurrency(e.target.value as CurrencyCode)}
+            className="rounded border px-3 py-1.5"
+          >
+            {CURRENCIES.map((code) => (
+              <option key={code} value={code}>
+                {code}
+              </option>
+            ))}
+          </select>
+        </label>
+      </header>
+
+      <form onSubmit={handleProcessInvoice} className="space-y-4 rounded border p-4">
+        <div>
+          <input
+            type="file"
+            accept="image/*,application/pdf"
+            onChange={handleFileChange}
+            className="block w-full text-sm"
+          />
+          {fileName && <p className="mt-1 text-sm text-gray-600">Selected: {fileName}</p>}
+        </div>
+
+        {preview && (
+          <img
+            src={preview}
+            alt="Invoice preview"
+            className="max-h-64 rounded border object-contain"
+          />
+        )}
+
+        <button
+          type="submit"
+          disabled={loading}
+          className="rounded bg-black px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+        >
+          {loading ? "Processing (up to 45s)..." : "Analyze Invoice"}
+        </button>
+
+        {error && <p className="text-sm text-red-600">{error}</p>}
+        {success && <p className="text-sm text-green-600">{success}</p>}
+      </form>
+
+      <section className="space-y-2">
+        <h2 className="text-lg font-semibold">Recent Invoices ({invoices.length})</h2>
+        {invoices.length === 0 ? (
+          <p className="text-sm text-gray-500">No invoices yet.</p>
+        ) : (
+          <ul className="divide-y rounded border">
+            {invoices.map((inv: InvoiceRecord) => (
+              <li
+                key={inv.id}
+                onClick={() => setSelectedInvoice(inv)}
+                className="flex cursor-pointer items-center justify-between p-3 hover:bg-gray-50"
+              >
+                <span className="font-medium">{inv.file_name}</span>
+                <span className="text-sm text-gray-600">
+                  {inv.currency} {inv.amount ?? "—"}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      {selectedInvoice && (
+        <section className="rounded border bg-gray-50 p-4 text-sm">
+          <h3 className="font-semibold">Selected Invoice</h3>
+          <pre className="mt-2 overflow-x-auto">{JSON.stringify(selectedInvoice, null, 2)}</pre>
+        </section>
+      )}
+    </main>
+  );
+}
